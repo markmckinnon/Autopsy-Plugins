@@ -82,6 +82,21 @@ from org.sleuthkit.autopsy.casemodule.services import FileManager
 from org.sleuthkit.autopsy.datamodel import ContentUtils
 
 
+# Turn the comma separated 'fileExtension' setting into a list of extensions.
+# None/empty/whitespace gives an empty list; blanks and leading dots are dropped,
+# e.g. " .jpg, docx ," -> ["jpg", "docx"].  Case is kept as typed, findFiles()
+# matches case-insensitively and the extension is used for the export sub-directory.
+def parseExtensionList(extensionString):
+    extensionList = []
+    if extensionString is None:
+        return extensionList
+    for fileExtension in extensionString.split(","):
+        fileExt = fileExtension.strip().lstrip(".").strip()
+        if fileExt and fileExt not in extensionList:
+            extensionList.append(fileExt)
+    return extensionList
+
+
 # Factory that defines the name and details of the module and allows Autopsy
 # to create instances of the modules that will do the analysis.
 class MassExportByExtensionIngestModuleFactory(IngestModuleFactoryAdapter):
@@ -116,7 +131,14 @@ class MassExportByExtensionIngestModuleFactory(IngestModuleFactoryAdapter):
         return True
 
     def createDataSourceIngestModule(self, ingestOptions):
-        return MassExportByExtensionIngestModule(self.settings)
+        # Use the job settings Autopsy passes in; self.settings is only set when the
+        # settings panel was opened.  Never raise here, it would abort the ingest job.
+        settings = ingestOptions
+        if not isinstance(settings, GenericIngestModuleJobSettings):
+            settings = self.settings
+        if not isinstance(settings, GenericIngestModuleJobSettings):
+            settings = GenericIngestModuleJobSettings()
+        return MassExportByExtensionIngestModule(settings)
 
 # Data Source-level ingest module.  One gets created per data source.
 class MassExportByExtensionIngestModule(DataSourceIngestModule):
@@ -129,8 +151,11 @@ class MassExportByExtensionIngestModule(DataSourceIngestModule):
     def __init__(self, settings):
         self.context = None
         self.local_settings = settings
-        extensionListTemp = self.local_settings.getSetting('fileExtension')
-        self.extensionList = extensionListTemp.split(",")
+        self.extensionList = []
+        try:
+            self.extensionList = parseExtensionList(self.local_settings.getSetting('fileExtension'))
+        except:
+            self.log(Level.WARNING, "Could not read setting 'fileExtension', no files will be exported")
 
     # Where any setup and configuration is done
     # 'context' is an instance of org.sleuthkit.autopsy.ingest.IngestJobContext.
@@ -148,6 +173,12 @@ class MassExportByExtensionIngestModule(DataSourceIngestModule):
     def process(self, dataSource, progressBar):
 
         self.log(Level.INFO, "Starting to process")
+
+        if not self.extensionList:
+            self.log(Level.WARNING, "No file extensions configured (setting 'fileExtension' is empty), nothing exported")
+            message = IngestMessage.createMessage(IngestMessage.MessageType.WARNING, MassExportByExtensionIngestModuleFactory.moduleName, "No file extensions configured - nothing exported")
+            IngestServices.getInstance().postMessage(message)
+            return IngestModule.ProcessResult.OK
 
         skCase = Case.getCurrentCase().getSleuthkitCase()
         fileManager = Case.getCurrentCase().getServices().getFileManager()
@@ -187,7 +218,7 @@ class MassExportByExtensionIngestModule(DataSourceIngestModule):
                     extractedFile = os.path.join(expDir, str(file.getId()) + "-" + file.getName())
                     ContentUtils.writeToFile(file, File(extractedFile))
                 except:
-                    self.log(Level.INFO, "Error writing File " + os.path.join(temporaryDirectory, file.getName()))
+                    self.log(Level.INFO, "Error writing File " + os.path.join(expDir, file.getName()))
                 
 
         message = IngestMessage.createMessage(IngestMessage.MessageType.DATA, "Mass Export By Extension Complete",  "Complete" )
@@ -271,7 +302,10 @@ class MassExportByExtensionSettingsWithUISettingsPanel(IngestModuleIngestJobSett
 
     # Custom load any data field and initialize the values
     def customizeComponents(self):
-        self.fileExtension_TF.setText(self.local_settings.getSetting('fileExtension')) 
+        fileExtension = self.local_settings.getSetting('fileExtension')
+        if fileExtension is None:
+            fileExtension = ""
+        self.fileExtension_TF.setText(fileExtension)
 
     # Return the settings used
     def getSettings(self):
