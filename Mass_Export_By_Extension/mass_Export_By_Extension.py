@@ -30,11 +30,14 @@
 # 
 # Comments 
 #   Version 1.0 - Initial version - February 2020
-# 
+#   Version 1.1 - Export files with "journal" in the name, validate extensions,
+#                 handle non-ASCII paths, report failed exports - December 2026
+#
 
 import jarray
 import inspect
 import os
+import re
 from subprocess import Popen, PIPE
 import json
 
@@ -56,6 +59,8 @@ from javax.swing.filechooser import FileNameExtensionFilter
 
 from java.lang import Class
 from java.lang import System
+from java.lang import IllegalArgumentException
+from java.lang import Throwable
 from java.sql  import DriverManager, SQLException
 from java.util.logging import Level
 from java.io import File
@@ -82,19 +87,63 @@ from org.sleuthkit.autopsy.casemodule.services import FileManager
 from org.sleuthkit.autopsy.datamodel import ContentUtils
 
 
-# Turn the comma separated 'fileExtension' setting into a list of extensions.
-# None/empty/whitespace gives an empty list; blanks and leading dots are dropped,
-# e.g. " .jpg, docx ," -> ["jpg", "docx"].  Case is kept as typed, findFiles()
-# matches case-insensitively and the extension is used for the export sub-directory.
+# An extension may contain letters, digits, '_' and '-', plus inner dots for
+# multi-part extensions such as tar.gz.  Anything else (SQL wildcards, path
+# separators, '..') is rejected, because the extension is used both in a
+# database query and as the name of the export sub-directory.
+VALID_EXTENSION = re.compile(r'^[\w-]+(\.[\w-]+)*$', re.UNICODE)
+
+# Turn the comma separated 'fileExtension' setting into a tuple
+# (valid extensions, rejected entries).  None/empty gives ([], []).
+# Whitespace, a leading '*' and leading dots are dropped and extensions are
+# lower-cased, e.g. " *.JPG, .docx ,a/b," -> (["jpg", "docx"], ["a/b"]).
 def parseExtensionList(extensionString):
     extensionList = []
+    invalidList = []
     if extensionString is None:
-        return extensionList
+        return extensionList, invalidList
     for fileExtension in extensionString.split(","):
-        fileExt = fileExtension.strip().lstrip(".").strip()
-        if fileExt and fileExt not in extensionList:
+        entry = fileExtension.strip()
+        if not entry:
+            continue
+        fileExt = entry.lstrip("*").lstrip(".").strip().lower()
+        if not fileExt or not VALID_EXTENSION.match(fileExt):
+            if entry not in invalidList:
+                invalidList.append(entry)
+        elif fileExt not in extensionList:
             extensionList.append(fileExt)
-    return extensionList
+    return extensionList, invalidList
+
+def escapeLike(text):
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+# WHERE clause for SleuthkitCase.findAllFilesWhere() that selects all files of
+# the data source with the given extension.  This replaces
+# FileManager.findFiles(dataSource, "%." + ext), whose query always adds
+# "name NOT LIKE '%journal%'" and so silently skipped files such as
+# "Journal.docx".  The 'extension' column (part after the last dot) narrows
+# the search; the name must still end with ".<ext>", as before, because TSK
+# also gives NTFS alternate data streams such as "x.pdf:Zone.Identifier" the
+# extension "pdf", and because multi-part extensions (tar.gz) are not in the
+# column.  Directories are skipped.
+def buildExtensionWhereClause(dataSourceId, fileExt, dirMetaTypes):
+    lastPart = fileExt.split(".")[-1]
+    likePattern = "%." + escapeLike(fileExt)
+    clause = "data_source_obj_id = %d AND LOWER(extension) = LOWER('%s')" % (dataSourceId, lastPart.replace("'", "''"))
+    clause += " AND LOWER(name) LIKE LOWER('%s') ESCAPE '\\'" % likePattern.replace("'", "''")
+    clause += " AND meta_type NOT IN (%s)" % ", ".join([str(metaType) for metaType in dirMetaTypes])
+    return clause
+
+# Text of a Python or Java exception (plain 'except Exception' does not catch
+# Java exceptions in Jython, so callers catch (Exception, Throwable)).
+def errorText(e):
+    try:
+        return unicode(e)
+    except:
+        return repr(e)
+
+def escapeHtml(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 # Factory that defines the name and details of the module and allows Autopsy
@@ -113,7 +162,7 @@ class MassExportByExtensionIngestModuleFactory(IngestModuleFactoryAdapter):
         return "Mass Export Of Files By Extension"
     
     def getModuleVersionNumber(self):
-        return "1.0"
+        return "1.1"
     
     def getDefaultIngestJobSettings(self):
         return GenericIngestModuleJobSettings()
@@ -152,10 +201,18 @@ class MassExportByExtensionIngestModule(DataSourceIngestModule):
         self.context = None
         self.local_settings = settings
         self.extensionList = []
+        self.invalidList = []
         try:
-            self.extensionList = parseExtensionList(self.local_settings.getSetting('fileExtension'))
+            self.extensionList, self.invalidList = parseExtensionList(self.local_settings.getSetting('fileExtension'))
         except:
             self.log(Level.WARNING, "Could not read setting 'fileExtension', no files will be exported")
+
+    def postMessage(self, messageType, subject, details=None):
+        if details is None:
+            message = IngestMessage.createMessage(messageType, MassExportByExtensionIngestModuleFactory.moduleName, subject)
+        else:
+            message = IngestMessage.createMessage(messageType, MassExportByExtensionIngestModuleFactory.moduleName, subject, details)
+        IngestServices.getInstance().postMessage(message)
 
     # Where any setup and configuration is done
     # 'context' is an instance of org.sleuthkit.autopsy.ingest.IngestJobContext.
@@ -164,7 +221,7 @@ class MassExportByExtensionIngestModule(DataSourceIngestModule):
         self.context = context
 
         #Show parameters that are passed in
-        self.log(Level.INFO, "extensionList  =====>" + str(self.extensionList))
+        self.log(Level.INFO, "extensionList  =====>" + repr(self.extensionList))
         
         # Throw an IngestModule.IngestModuleException exception if there was a problem setting up
         # raise IngestModuleException(IngestModule(), "Oh No!")
@@ -174,57 +231,84 @@ class MassExportByExtensionIngestModule(DataSourceIngestModule):
 
         self.log(Level.INFO, "Starting to process")
 
+        if self.invalidList:
+            invalidText = ", ".join(self.invalidList)
+            self.log(Level.WARNING, "Ignoring invalid file extension(s): " + invalidText)
+            self.postMessage(IngestMessage.MessageType.WARNING, "Ignored invalid file extension(s): " + invalidText)
+
         if not self.extensionList:
             self.log(Level.WARNING, "No file extensions configured (setting 'fileExtension' is empty), nothing exported")
-            message = IngestMessage.createMessage(IngestMessage.MessageType.WARNING, MassExportByExtensionIngestModuleFactory.moduleName, "No file extensions configured - nothing exported")
-            IngestServices.getInstance().postMessage(message)
+            self.postMessage(IngestMessage.MessageType.WARNING, "No file extensions configured - nothing exported")
             return IngestModule.ProcessResult.OK
 
         skCase = Case.getCurrentCase().getSleuthkitCase()
-        fileManager = Case.getCurrentCase().getServices().getFileManager()
-        
+        dirMetaTypes = [TskData.TSK_FS_META_TYPE_ENUM.TSK_FS_META_TYPE_DIR.getValue(),
+                        TskData.TSK_FS_META_TYPE_ENUM.TSK_FS_META_TYPE_VIRT_DIR.getValue()]
+
         # we don't know how much work there is yet
         progressBar.switchToIndeterminate()
-        
-		# Create Event Log directory in temp directory, if it exists then continue on processing		
-        exportDirectory = Case.getCurrentCase().getExportDirectory()
-        exportDir = os.path.join(exportDirectory, "Mass_Export")
 
-        self.log(Level.INFO, "create Directory " + exportDir)
-        try:
-            os.mkdir(exportDir)
-        except:
-            self.log(Level.INFO, "Mass Export directory already exists" + exportDir)
-            
-        for fileExtension in self.extensionList:
-            fileExt = fileExtension.strip()
-            files = fileManager.findFiles(dataSource, "%." + fileExt)
+        # Create the export directory, if it exists then continue on processing
+        exportDir = os.path.join(Case.getCurrentCase().getExportDirectory(), "Mass_Export")
+        self.log(Level.INFO, "Export directory " + exportDir)
+
+        totalExported = 0
+        totalFailed = 0
+        summary = []
+        for fileExt in self.extensionList:
+            if self.context.isJobCancelled():
+                return IngestModule.ProcessResult.OK
+            progressBar.progress("Exporting *." + fileExt)
+
+            try:
+                files = skCase.findAllFilesWhere(buildExtensionWhereClause(dataSource.getId(), fileExt, dirMetaTypes))
+            except (Exception, Throwable) as e:
+                self.log(Level.SEVERE, "Error searching for files with extension " + fileExt + ": " + errorText(e))
+                summary.append("*." + fileExt + ": search failed (" + errorText(e) + ")")
+                totalFailed += 1
+                continue
             numFiles = len(files)
-            self.log(Level.INFO, "found " + str(numFiles) + " files for extension ==> " + str(fileExtension))
+            self.log(Level.INFO, "found " + str(numFiles) + " files for extension ==> " + fileExt)
 
             expDir = os.path.join(exportDir, fileExt)
-            try: 
-                os.mkdir(expDir)
-            except:
-                self.log(Level.INFO, "Directory already exists ==> " + str(expDir))
-            
+            expDirFile = File(expDir)
+            if not expDirFile.isDirectory() and not expDirFile.mkdirs():
+                self.log(Level.SEVERE, "Could not create export directory " + expDir)
+                summary.append("*." + fileExt + ": could not create " + expDir + ", " + str(numFiles) + " file(s) not exported")
+                totalFailed += numFiles
+                continue
+
+            exported = 0
+            failed = 0
             for file in files:
                 #self.log(Level.INFO, 'Parent Path is ==> ' + file.getParentPath())
                 if self.context.isJobCancelled():
                     return IngestModule.ProcessResult.OK
 
+                extractedFile = os.path.join(expDir, str(file.getId()) + "-" + file.getName())
                 try:
                     #self.log(Level.INFO, "Writing file ==> " + file.getName())
-                    extractedFile = os.path.join(expDir, str(file.getId()) + "-" + file.getName())
                     ContentUtils.writeToFile(file, File(extractedFile))
-                except:
-                    self.log(Level.INFO, "Error writing File " + os.path.join(expDir, file.getName()))
-                
+                    exported += 1
+                except (Exception, Throwable) as e:
+                    failed += 1
+                    self.log(Level.WARNING, "Error writing file " + extractedFile + " (obj_id " + str(file.getId()) + "): " + errorText(e))
 
-        message = IngestMessage.createMessage(IngestMessage.MessageType.DATA, "Mass Export By Extension Complete",  "Complete" )
-        IngestServices.getInstance().postMessage(message)
+            totalExported += exported
+            totalFailed += failed
+            summary.append("*." + fileExt + ": " + str(exported) + " exported, " + str(failed) + " failed")
 
-        return IngestModule.ProcessResult.OK                
+        subject = "Export complete: " + str(totalExported) + " file(s) exported, " + str(totalFailed) + " failed"
+        details = "<br>".join([escapeHtml(line) for line in summary]) + "<br>Export directory: " + escapeHtml(exportDir)
+        if totalFailed:
+            subject += " - see the Autopsy log for details"
+            messageType = IngestMessage.MessageType.WARNING
+        else:
+            messageType = IngestMessage.MessageType.INFO
+        self.log(Level.INFO, subject)
+        self.postMessage(messageType, subject, details)
+
+        return IngestModule.ProcessResult.OK
 		
 # UI that is shown to user for each ingest job so they can configure the job.
 class MassExportByExtensionSettingsWithUISettingsPanel(IngestModuleIngestJobSettingsPanel):
@@ -257,7 +341,7 @@ class MassExportByExtensionSettingsWithUISettingsPanel(IngestModuleIngestJobSett
         self.gbcPanel0 = GridBagConstraints() 
         self.panel0.setLayout( self.gbPanel0 ) 
 
-        self.Label_2 = JLabel("List of File Extensions to Export, Comma Seperated no dots (.)")
+        self.Label_2 = JLabel("List of File Extensions to Export, Comma Separated (e.g. jpg,docx,tar.gz)")
         self.Label_2.setEnabled(True)
         self.gbcPanel0.gridx = 2 
         self.gbcPanel0.gridy = 5 
@@ -307,6 +391,8 @@ class MassExportByExtensionSettingsWithUISettingsPanel(IngestModuleIngestJobSett
             fileExtension = ""
         self.fileExtension_TF.setText(fileExtension)
 
-    # Return the settings used
+    # Return the settings used.  Read the text field here as well: focusLost
+    # is not fired if the user clicks Next/Start without leaving the field.
     def getSettings(self):
+        self.local_settings.setSetting('fileExtension', self.fileExtension_TF.getText())
         return self.local_settings
